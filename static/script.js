@@ -252,6 +252,7 @@ async function uploadFile() {
             progressText.textContent = "100%";
             uploadStatus.textContent = "Upload and processing complete!";
             uploadResponse.textContent = `Uploaded: ${data.filename}`;
+            loadDocuments();
         } else {
             uploadStatus.textContent = "Upload failed.";
             uploadResponse.textContent = data.message || "Something went wrong.";
@@ -270,8 +271,87 @@ async function uploadFile() {
     xhr.send(formData);
 }
 
+async function loadDocuments() {
+    const listEl = document.getElementById("documentList");
+    if (!listEl) return;
+
+    try {
+        const response = await fetch("/documents");
+        if (!response.ok) {
+            throw new Error("Failed to load documents");
+        }
+        const data = await response.json();
+        const docs = data.documents || [];
+
+        listEl.innerHTML = "";
+        if (docs.length === 0) {
+            const emptyMsg = document.createElement("p");
+            emptyMsg.className = "empty-docs";
+            emptyMsg.textContent = "No documents indexed yet.";
+            listEl.appendChild(emptyMsg);
+            return;
+        }
+
+        docs.forEach(doc => {
+            const item = document.createElement("div");
+            item.className = "document-item";
+
+            const info = document.createElement("div");
+            info.className = "document-meta";
+
+            const name = document.createElement("strong");
+            name.textContent = doc.filename;
+
+            const count = document.createElement("span");
+            count.textContent = `${doc.chunks} chunk${doc.chunks === 1 ? "" : "s"}`;
+
+            info.append(name, count);
+
+            const deleteBtn = document.createElement("button");
+            deleteBtn.type = "button";
+            deleteBtn.className = "delete-btn";
+            deleteBtn.textContent = "Delete";
+            deleteBtn.addEventListener("click", () => deleteDocument(doc.filename, deleteBtn));
+
+            item.append(info, deleteBtn);
+            listEl.appendChild(item);
+        });
+    } catch (error) {
+        console.error("Error loading documents:", error);
+    }
+}
+
+async function deleteDocument(filename, button) {
+    const uploadResponse = document.getElementById("uploadResponse");
+    if (button) {
+        button.disabled = true;
+        button.textContent = "Deleting...";
+    }
+
+    try {
+        const response = await fetch(`/documents/${encodeURIComponent(filename)}`, {
+            method: "DELETE"
+        });
+        const data = await response.json();
+        if (!response.ok) {
+            throw new Error(data.message || "Failed to delete document");
+        }
+        uploadResponse.textContent = data.message || `Deleted ${filename}`;
+        await loadDocuments();
+    } catch (error) {
+        if (button) {
+            button.disabled = false;
+            button.textContent = "Delete";
+        }
+        uploadResponse.textContent = error.message || "Failed to delete document.";
+        console.error("Error deleting document:", error);
+    }
+}
+
 document.getElementById("messageInput").addEventListener("keydown",function(event){
     if (event.key === "Enter"){
         sendMessage();
     }
 });
+
+loadDocuments();

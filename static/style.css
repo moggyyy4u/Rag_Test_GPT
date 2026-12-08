@@ -116,3 +116,68 @@ button:hover {
     font-size: 14px;
     color: #166534;
 }
+
+.documents-section {
+    background-color: white;
+    padding: 18px;
+    margin-top: 20px;
+    max-width: 90%;
+    border-radius: 10px;
+    border: 1px solid #e0e4e8;
+}
+
+.documents-section h3 {
+    margin-top: 0;
+}
+
+.document-item {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 12px;
+    padding: 10px 12px;
+    margin-top: 10px;
+    background-color: #f4f6f8;
+    border-radius: 8px;
+}
+
+.document-meta {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+}
+
+.document-meta strong {
+    overflow-wrap: anywhere;
+}
+
+.document-meta span {
+    font-size: 13px;
+    color: #555;
+    background-color: #e2e8f0;
+    padding: 4px 8px;
+    border-radius: 6px;
+}
+
+.empty-docs {
+    margin: 0;
+    color: #64748b;
+    font-size: 14px;
+}
+
+.delete-btn {
+    background-color: #dc2626;
+    padding: 8px 14px;
+    font-size: 14px;
+    flex-shrink: 0;
+}
+
+.delete-btn:hover {
+    background-color: #b91c1c;
+}
+
+.delete-btn:disabled {
+    opacity: 0.6;
+    cursor: not-allowed;
+}

@@ -1,6 +1,7 @@
 import json
 import os
 import re
+import threading
 import time
 import numpy as np
 
@@ -37,6 +38,11 @@ def get_embedding_model():
         embedding_model=SentenceTransformer("all-MiniLM-L6-v2")
     return embedding_model
 
+VECTOR_STORE_DIR = "vector_store"
+FAISS_INDEX_PATH = os.path.join(VECTOR_STORE_DIR, "faiss.index")
+CHUNKS_PATH = os.path.join(VECTOR_STORE_DIR, "chunks.json")
+
+store_lock = threading.Lock()
 faiss_index = None
 chunks = []
 uploaded_files = set()
@@ -44,6 +50,59 @@ upload_progress={
      "percent":0,
      "status":"idle"
 }
+
+
+def save_vector_store():
+    """Persist the FAISS index and chunk metadata to disk, or clear files if empty."""
+    if faiss_index is None or not chunks:
+        for path in (FAISS_INDEX_PATH, CHUNKS_PATH):
+            if os.path.exists(path):
+                os.remove(path)
+        return
+
+    os.makedirs(VECTOR_STORE_DIR, exist_ok=True)
+    tmp_index = FAISS_INDEX_PATH + ".tmp"
+    tmp_chunks = CHUNKS_PATH + ".tmp"
+    faiss.write_index(faiss_index, tmp_index)
+    with open(tmp_chunks, "w", encoding="utf-8") as f:
+        json.dump(chunks, f, ensure_ascii=False)
+    os.replace(tmp_index, FAISS_INDEX_PATH)
+    os.replace(tmp_chunks, CHUNKS_PATH)
+
+
+def load_vector_store():
+    """Load persisted FAISS index and chunk metadata from disk if present."""
+    global faiss_index, chunks, uploaded_files
+    if not (os.path.exists(FAISS_INDEX_PATH) and os.path.exists(CHUNKS_PATH)):
+        return
+
+    loaded_index = faiss.read_index(FAISS_INDEX_PATH)
+    with open(CHUNKS_PATH, "r", encoding="utf-8") as f:
+        loaded_chunks = json.load(f)
+
+    if loaded_index.ntotal != len(loaded_chunks):
+        print("Vector store mismatch detected; resetting in-memory state.")
+        return
+
+    faiss_index = loaded_index
+    chunks = loaded_chunks
+    uploaded_files = {chunk["filename"] for chunk in chunks}
+    print(f"Loaded persisted vector store: {len(chunks)} chunks across {len(uploaded_files)} file(s).")
+
+
+def list_indexed_documents():
+    """Return sorted indexed filenames with their stored chunk counts."""
+    counts = {}
+    for chunk in chunks:
+        name = chunk["filename"]
+        counts[name] = counts.get(name, 0) + 1
+    return [
+        {"filename": name, "chunks": counts[name]}
+        for name in sorted(counts)
+    ]
+
+
+load_vector_store()
 
 
 STOPWORDS = {
@@ -65,36 +124,41 @@ MARKER_PREFIXES = tuple(
 
 def retrieve_chunks(message, top_k=3, threshold=0.40):
     """Retrieve top-k normalized PDF chunks meeting the similarity threshold."""
-    if faiss_index is None or not chunks:
-        return []
+    with store_lock:
+        if faiss_index is None or not chunks:
+            return []
 
     question_vector = get_embedding_model().encode(
         [message],
         normalize_embeddings=True
     )
-    similarities, indices = faiss_index.search(question_vector, top_k)
 
-    print("Similarities scores: ", similarities[0])
-    print(f"Retrieved indices: {indices[0]}")
+    with store_lock:
+        if faiss_index is None or not chunks:
+            return []
+        similarities, indices = faiss_index.search(question_vector, top_k)
 
-    retrieved = []
-    for score, idx in zip(similarities[0], indices[0]):
-        if idx < 0 or idx >= len(chunks) or score < threshold:
-            continue
+        print("Similarities scores: ", similarities[0])
+        print(f"Retrieved indices: {indices[0]}")
 
-        chunk = chunks[idx]
-        print(f"Score: {score}")
-        print(f"Page: {chunk['page']}")
-        print(f"Chunk text: {chunk['text']}")
-        print("-" * 50)
+        retrieved = []
+        for score, idx in zip(similarities[0], indices[0]):
+            if idx < 0 or idx >= len(chunks) or score < threshold:
+                continue
 
-        retrieved.append({
-            "text": chunk["text"],
-            "page": chunk["page"],
-            "filename": chunk["filename"],
-            "score": float(score),
-            "vector": faiss_index.reconstruct(int(idx)),
-        })
+            chunk = chunks[idx]
+            print(f"Score: {score}")
+            print(f"Page: {chunk['page']}")
+            print(f"Chunk text: {chunk['text']}")
+            print("-" * 50)
+
+            retrieved.append({
+                "text": chunk["text"],
+                "page": chunk["page"],
+                "filename": chunk["filename"],
+                "score": float(score),
+                "vector": faiss_index.reconstruct(int(idx)),
+            })
 
     return retrieved
 
@@ -469,6 +533,8 @@ def upload():
             position += chunk_size - overlap
 
     if not new_chunks:
+        if os.path.exists(file_path):
+            os.remove(file_path)
         upload_progress = {"percent": 0, "status": "idle"}
         return {
             "message": "No readable text found in this PDF.",
@@ -505,12 +571,20 @@ def upload():
         "status": "Updating FAISS index..."
     }
 
-    if faiss_index is None:
-        faiss_index = faiss.IndexFlatIP(dimension)
+    with store_lock:
+        if filename in uploaded_files:
+            return {
+                "message": "This file has already been uploaded",
+                "filename": filename
+            }, 409
 
-    faiss_index.add(vectors)
-    chunks.extend(new_chunks)
-    uploaded_files.add(filename)
+        if faiss_index is None:
+            faiss_index = faiss.IndexFlatIP(dimension)
+
+        faiss_index.add(vectors)
+        chunks.extend(new_chunks)
+        uploaded_files.add(filename)
+        save_vector_store()
 
     upload_progress = {
         "percent": 100,
@@ -521,6 +595,60 @@ def upload():
         "filename": filename,
         "chunks": len(chunks),
         "vectors": vectors.shape[0]
+    }
+
+
+@app.route("/documents", methods=["GET"])
+def get_documents():
+    with store_lock:
+        return {"documents": list_indexed_documents()}
+
+
+@app.route("/documents/<path:filename>", methods=["DELETE"])
+def delete_document(filename):
+    global faiss_index, chunks
+    safe_name = os.path.basename(filename)
+    if not safe_name or safe_name != filename:
+        return {"message": "Invalid filename."}, 400
+
+    with store_lock:
+        kept_indices = []
+        kept_chunks = []
+        for idx, chunk in enumerate(chunks):
+            if chunk["filename"] != safe_name:
+                kept_indices.append(idx)
+                kept_chunks.append(chunk)
+
+        removed_chunks = len(chunks) - len(kept_chunks)
+        if removed_chunks > 0:
+            if kept_chunks and faiss_index is not None:
+                kept_vectors = np.asarray(
+                    [faiss_index.reconstruct(idx) for idx in kept_indices],
+                    dtype="float32",
+                )
+                new_index = faiss.IndexFlatIP(faiss_index.d)
+                new_index.add(kept_vectors)
+                faiss_index = new_index
+            else:
+                faiss_index = None
+
+            chunks = kept_chunks
+            uploaded_files.discard(safe_name)
+            save_vector_store()
+
+        file_path = os.path.join("uploads", safe_name)
+        removed_file = False
+        if os.path.exists(file_path):
+            os.remove(file_path)
+            removed_file = True
+
+    if removed_chunks == 0 and not removed_file:
+        return {"message": "Document not found."}, 404
+
+    return {
+        "message": f"Deleted {safe_name}",
+        "filename": safe_name,
+        "deleted_chunks": removed_chunks,
     }
 
 @app.route("/")

@@ -15,9 +15,7 @@
 
     <div id="chatHistory"></div>
 
-    <script src="{{ url_for('static', filename='script.js') }}"></script>
-
-    <h2> Upload a document</h2>
+    <h2>Upload a document</h2>
 
     <input type="file" id="fileInput" accept=".pdf">
 
@@ -29,6 +27,13 @@
         <span id="progressText">0%</span>
         <p id="uploadStatus"></p>
     </div>
+
+    <div id="documentsSection" class="documents-section">
+        <h3>Uploaded documents</h3>
+        <div id="documentList"></div>
+    </div>
+
+    <script src="{{ url_for('static', filename='script.js') }}"></script>
 
 </body>
 </html>
