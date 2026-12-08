@@ -1,4 +1,6 @@
-import time
+import json
+import os
+import re
 import time
 import numpy as np
 
@@ -7,8 +9,6 @@ from flask import Flask, render_template, request, Response, stream_with_context
 print("Flask:", round(time.perf_counter()-start, 2))
 
 start = time.perf_counter()
-import json
-import os
 print("JSON and OS:", round(time.perf_counter()-start, 2))
 
 start = time.perf_counter()
@@ -46,201 +46,374 @@ upload_progress={
 }
 
 
+STOPWORDS = {
+    "a", "an", "and", "are", "as", "at", "be", "by", "for", "from", "has", "have",
+    "in", "is", "it", "its", "of", "on", "or", "that", "the", "their", "this",
+    "to", "was", "were", "which", "with", "can", "into", "such", "also", "when",
+    "where", "each", "not", "only", "both", "than", "then", "they", "these",
+    "those", "there", "will", "would", "could", "should", "about", "more", "some",
+}
+
+DOC_MARKER = "[NOTES]"
+GEN_MARKER = "[GENERAL]"
+MARKER_PREFIXES = tuple(
+    marker[:k]
+    for marker in (DOC_MARKER, GEN_MARKER)
+    for k in range(1, len(marker))
+)
+
+
+def retrieve_chunks(message, top_k=3, threshold=0.40):
+    """Retrieve top-k normalized PDF chunks meeting the similarity threshold."""
+    if faiss_index is None or not chunks:
+        return []
+
+    question_vector = get_embedding_model().encode(
+        [message],
+        normalize_embeddings=True
+    )
+    similarities, indices = faiss_index.search(question_vector, top_k)
+
+    print("Similarities scores: ", similarities[0])
+    print(f"Retrieved indices: {indices[0]}")
+
+    retrieved = []
+    for score, idx in zip(similarities[0], indices[0]):
+        if idx < 0 or idx >= len(chunks) or score < threshold:
+            continue
+
+        chunk = chunks[idx]
+        print(f"Score: {score}")
+        print(f"Page: {chunk['page']}")
+        print(f"Chunk text: {chunk['text']}")
+        print("-" * 50)
+
+        retrieved.append({
+            "text": chunk["text"],
+            "page": chunk["page"],
+            "filename": chunk["filename"],
+            "score": float(score),
+            "vector": faiss_index.reconstruct(int(idx)),
+        })
+
+    return retrieved
+
+
+def build_chat_prompt(message, retrieved_chunks):
+    """Build a plain-text prompt with [NOTES]/[GENERAL] markers when context exists."""
+    if not retrieved_chunks:
+        return (
+            "You are a helpful school assistant.\n"
+            "Answer the user's question clearly and concisely using accurate general knowledge.\n"
+            "Use plain text or simple bullet points.\n\n"
+            f"User question:\n{message}"
+        )
+
+    formatted_excerpts = "\n\n".join(
+        f"[Excerpt {idx} | {chunk['filename']}, Page {chunk['page']}]\n{chunk['text']}"
+        for idx, chunk in enumerate(retrieved_chunks, start=1)
+    )
+
+    return (
+        "You are a helpful school assistant answering a student's question using uploaded notes and general knowledge.\n\n"
+        "Format your response using EXACTLY these two section headers on their own lines:\n"
+        "[NOTES]\n"
+        "[GENERAL]\n\n"
+        "Rules:\n"
+        "1. Start your reply immediately with [NOTES].\n"
+        "2. Under [NOTES], directly summarize the relevant concepts, definitions, or facts present in the uploaded excerpts "
+        "(even if the excerpts only cover related background or general concepts rather than every specific sub-topic in the question).\n"
+        "3. Under [NOTES], NEVER write negative disclaimers such as 'The excerpts do not mention...' or 'The notes do not address...'. "
+        "State ONLY facts directly supported by the excerpts. If nothing in the excerpts relates to the question, leave [NOTES] blank.\n"
+        "4. Under [GENERAL], explain ONLY the parts of the question not covered in [NOTES] using accurate general knowledge. "
+        "Do NOT repeat what you wrote under [NOTES]. Leave [GENERAL] blank if [NOTES] completely answers the question.\n\n"
+        f"Uploaded excerpts:\n{formatted_excerpts}\n\n"
+        f"User question:\n{message}"
+    )
+
+
+class SectionStreamParser:
+    """Incrementally route streamed tokens into 'document' or 'general' sections."""
+
+    def __init__(self, has_context):
+        self.has_context = has_context
+        self.current_section = None if has_context else "general"
+        self.buffer = ""
+        self.raw_sections = {"document": [], "general": []}
+        self._marker_re = re.compile(r"\[(?:NOTES|GENERAL)\]\s*:?\s*", re.IGNORECASE)
+
+    def _emit(self, section, text):
+        if not text:
+            return []
+        self.raw_sections[section].append(text)
+        return [(section, text)]
+
+    def feed(self, token):
+        if not self.has_context:
+            return self._emit("general", token)
+
+        self.buffer += token
+        emitted = []
+
+        while self.buffer:
+            match = self._marker_re.search(self.buffer)
+            if match:
+                before = self.buffer[:match.start()]
+                if before:
+                    target = self.current_section or "general"
+                    emitted.extend(self._emit(target, before))
+
+                marker_text = match.group(0).upper()
+                self.current_section = "document" if "NOTES" in marker_text else "general"
+                self.buffer = self.buffer[match.end():]
+                continue
+
+            # Hold back any trailing '[' prefix that might become [NOTES] or [GENERAL].
+            upper_buf = self.buffer.upper()
+            hold_len = 0
+            for prefix in MARKER_PREFIXES:
+                if upper_buf.endswith(prefix) and len(prefix) > hold_len:
+                    hold_len = len(prefix)
+
+            safe_len = len(self.buffer) - hold_len
+            if safe_len <= 0:
+                break
+
+            if self.current_section is None:
+                # Wait briefly for a leading [NOTES] header before assuming general text.
+                stripped = self.buffer[:safe_len].lstrip()
+                if not stripped:
+                    self.buffer = self.buffer[safe_len:]
+                    continue
+                if len(stripped) < 12 and hold_len == 0:
+                    break
+                self.current_section = "general"
+
+            chunk = self.buffer[:safe_len]
+            self.buffer = self.buffer[safe_len:]
+            emitted.extend(self._emit(self.current_section, chunk))
+            break
+
+        return emitted
+
+    def flush(self):
+        if not self.buffer:
+            return []
+        target = self.current_section or "general"
+        text = self.buffer
+        self.buffer = ""
+        return self._emit(target, text)
+
+    def get_sections(self):
+        return (
+            "".join(self.raw_sections["document"]).strip(),
+            "".join(self.raw_sections["general"]).strip(),
+        )
+
+
+def _content_words(text):
+    return {
+        word for word in re.findall(r"[a-z0-9]+", text.lower())
+        if len(word) > 2 and word not in STOPWORDS
+    }
+
+
+def _split_units(text):
+    """Split text into sentence/line units while preserving original separators."""
+    if not text.strip():
+        return []
+
+    units = []
+    lines = text.splitlines(keepends=True)
+    for line in lines:
+        stripped = line.rstrip("\r\n")
+        newline = line[len(stripped):]
+        if not stripped.strip():
+            if units:
+                units[-1] = (units[-1][0], units[-1][1] + line)
+            continue
+
+        parts = re.split(r"(?<=[.!?])\s+(?=[A-Z0-9`*\"'(])", stripped)
+        for idx, part in enumerate(parts):
+            sep = " " if idx < len(parts) - 1 else newline
+            units.append((part.strip(), sep))
+    return units
+
+
+def _join_units(units):
+    return "".join(f"{text}{sep}" for text, sep in units).strip()
+
+
+DISCLAIMER_PATTERNS = (
+    "do not directly address",
+    "does not directly address",
+    "do not address",
+    "does not address",
+    "do not mention",
+    "does not mention",
+    "not mentioned in the",
+    "not covered in the",
+    "no information in the",
+    "excerpts focus on",
+    "excerpts provided do not",
+    "provided excerpts do not",
+)
+
+
+def _is_meta_disclaimer(text):
+    lower = text.lower()
+    return any(pattern in lower for pattern in DISCLAIMER_PATTERNS)
+
+
+def reconcile_sections(raw_doc, raw_gen, retrieved_chunks):
+    """Verify note grounding, strip meta-disclaimers, deduplicate general text, and filter sources."""
+    if not retrieved_chunks:
+        return "", raw_gen.strip(), []
+
+    doc_units = [
+        (text, sep) for text, sep in _split_units(raw_doc)
+        if not _is_meta_disclaimer(text)
+    ]
+    gen_units = _split_units(raw_gen)
+
+    if not doc_units and not gen_units:
+        return "", "", []
+
+    all_texts = [text for text, _ in doc_units] + [text for text, _ in gen_units]
+    unit_vectors = get_embedding_model().encode(all_texts, normalize_embeddings=True)
+    chunk_vectors = np.asarray([c["vector"] for c in retrieved_chunks], dtype="float32")
+    chunk_words = [_content_words(c["text"]) for c in retrieved_chunks]
+
+    sim_matrix = unit_vectors @ chunk_vectors.T
+    doc_count = len(doc_units)
+
+    kept_doc = []
+    kept_doc_indices = []
+    moved_to_gen = []
+    matched_chunk_indices = set()
+
+    for idx, (unit_text, sep) in enumerate(doc_units):
+        sims = sim_matrix[idx]
+        best_chunk_idx = int(np.argmax(sims))
+        max_sim = float(sims[best_chunk_idx])
+        unit_words = _content_words(unit_text)
+        overlap = len(unit_words & chunk_words[best_chunk_idx])
+
+        # Keep in document_answer only if semantically/lexically grounded in a chunk.
+        is_grounded = max_sim >= 0.38 or (max_sim >= 0.30 and overlap >= 2)
+        if is_grounded:
+            kept_doc.append((unit_text, sep))
+            kept_doc_indices.append(idx)
+            matched_chunk_indices.add(best_chunk_idx)
+        else:
+            moved_to_gen.append((unit_text, sep))
+
+    # Keep general_answer intact rather than pulling list items into document_answer,
+    # and drop general sentences that duplicate what is already covered in document_answer.
+    kept_gen = list(moved_to_gen)
+    if kept_doc_indices:
+        doc_vecs = unit_vectors[kept_doc_indices]
+        for offset, (unit_text, sep) in enumerate(gen_units):
+            gen_idx = doc_count + offset
+            dup_sims = unit_vectors[gen_idx] @ doc_vecs.T
+            if float(np.max(dup_sims)) >= 0.72:
+                continue
+            kept_gen.append((unit_text, sep))
+    else:
+        kept_gen.extend(gen_units)
+
+    document_answer = _join_units(kept_doc)
+    general_answer = _join_units(kept_gen)
+
+    if not document_answer:
+        sources = []
+    else:
+        sources = [
+            {
+                "text": retrieved_chunks[i]["text"],
+                "page": retrieved_chunks[i]["page"],
+                "filename": retrieved_chunks[i]["filename"],
+            }
+            for i in sorted(matched_chunk_indices)
+        ]
+
+    return document_answer, general_answer, sources
+
+
 @app.route("/chat", methods=["POST"])
 def chat():
     global faiss_index, chunks
     data = request.get_json()
     message = data["message"]
 
-    retrieved_chunks=[]
-    context=""
     print("FAISS index:", faiss_index)
-    print("Number of chunks:",len(chunks))
-    if faiss_index is not None and len(chunks)>0:
-       
+    print("Number of chunks:", len(chunks))
+    retrieved_chunks = retrieve_chunks(message, top_k=3, threshold=0.40)
+    prompt = build_chat_prompt(message, retrieved_chunks)
 
-        question_vector = get_embedding_model().encode(
-        [message],
-        normalize_embeddings=True
-        )
-
-        similarities, indices = faiss_index.search(question_vector,3)
-
-        print("Similarities scores: ",similarities[0] )
-        print(f"Retrieved indices: {indices[0]}")
-
-        threshold= 0.40
-
-        for score, i in zip(similarities[0],indices[0]):
-
-            if score>= threshold:
-
-                chunk=chunks[i]
-
-                print(f"Score: {score}")
-                print(f"Page: {chunk['page']}")
-                print(f"Chunk text: {chunk["text"]}")
-                print("-"*50)
-
-                retrieved_chunks.append({
-                    "text": chunk["text"],
-                    "page": chunk["page"],
-                    "filename": chunk["filename"]
-        })
-
- 
-
-    context = "\n\n".join(
-        chunk["text"] for chunk in retrieved_chunks
-    )
-    
-    if retrieved_chunks:
-    
-
-            
-        prompt = f"""
-        You are a helpful school assistant.
-
-        Return ONLY a valid JSON object with exactly these two keys:
-        - "document_answer"
-        - "general_answer"
-
-        DOCUMENT ANSWER:
-        Answer using ONLY facts directly supported by the uploaded context.
-        If the context does not answer part of the question, do not guess.
-
-        GENERAL ANSWER:
-        Answer the parts not covered by the uploaded context using accurate general knowledge.
-        Do not repeat information already given in document_answer.
-
-        If a section has nothing useful to contribute, use an empty string.
-
-        Do not include Markdown fences or text outside the JSON object.
-
-        Uploaded context:
-        {context}
-
-        User question:
-        {message}
-        """
-
-
-    else:
-
-        prompt = f"""
-        You are a helpful school assistant.
-
-        Return ONLY a valid JSON object with exactly these two keys:
-        - "document_answer"
-        - "general_answer"
-
-        Set "document_answer" to an empty string.
-
-        Answer the user's question using accurate general knowledge in "general_answer".
-
-        Do not include Markdown fences or text outside the JSON object.
-
-        User question:
-        {message}
-        """
-         
-    
     response = ollama.chat(
-        model ="qwen2.5:3b",
+        model="qwen2.5:3b",
         messages=[
             {
-                "role":"user",
-                "content":prompt
+                "role": "user",
+                "content": prompt
             }
         ],
         stream=True
     )
+
     @stream_with_context
     def generate():
-        generation_start=time.perf_counter()
-        first_token_time=None
-        answer = ""
-        yield f"data: {json.dumps({'type':'start','has_document_context':len(retrieved_chunks)>0})}\n\n"
+        generation_start = time.perf_counter()
+        first_token_time = None
+        parser = SectionStreamParser(has_context=bool(retrieved_chunks))
+
+        yield f"data: {json.dumps({'type': 'start', 'has_document_context': bool(retrieved_chunks)})}\n\n"
 
         for chunk in response:
-            text=chunk["message"]["content"]
+            text = chunk["message"]["content"]
 
             if first_token_time is None:
-                 first_token_time=time.perf_counter()
-                 print("Time to first token:", round(first_token_time-generation_start,2),"seconds")
-                 
-            answer+=text
+                first_token_time = time.perf_counter()
+                print("Time to first token:", round(first_token_time - generation_start, 2), "seconds")
 
-            print("Sending token:", repr(text), flush=True)
+            for section, piece in parser.feed(text):
+                yield f"data: {json.dumps({'type': 'token', 'section': section, 'content': piece})}\n\n"
 
-            yield f"data: {json.dumps({'type':'token','content': text})}\n\n"
+        for section, piece in parser.flush():
+            yield f"data: {json.dumps({'type': 'token', 'section': section, 'content': piece})}\n\n"
 
-        print("Total generation time:",round(time.perf_counter()-generation_start,2),"seconds")
-        
-        
-        document_answer = ""
-        general_answer = ""
+        print("Total generation time:", round(time.perf_counter() - generation_start, 2), "seconds")
 
-        print("FULL MODEL RESPONSE:", repr(answer))
+        raw_doc, raw_gen = parser.get_sections()
+        print("RAW DOCUMENT SECTION:", repr(raw_doc))
+        print("RAW GENERAL SECTION:", repr(raw_gen))
 
-        try:
-            parsed_answer = json.loads(answer)
-
-        except json.JSONDecodeError:
-            try:
-                json_start = answer.find("{")
-                json_end = answer.rfind("}") + 1
-
-                if json_start != -1 and json_end > json_start:
-                    parsed_answer = json.loads(answer[json_start:json_end])
-                else:
-                    raise ValueError("No JSON object found")
-
-            except (json.JSONDecodeError, ValueError):
-                parsed_answer = {}
-
-        document_answer = parsed_answer.get("document_answer", "")
-        general_answer = parsed_answer.get("general_answer", "")
-
-        if not isinstance(document_answer, str):
-            document_answer = ""
-
-        if not isinstance(general_answer, str):
-            general_answer = ""
-
-        if not document_answer.strip():
-            document_answer = ""
-            sources = []
-        else:
-            sources = retrieved_chunks
-
-        if not general_answer.strip():
-            general_answer = ""
+        document_answer, general_answer, sources = reconcile_sections(
+            raw_doc, raw_gen, retrieved_chunks
+        )
 
         if not document_answer and not general_answer:
-            general_answer = "I couldn't format the response correctly. Please try again."
+            general_answer = "I couldn't generate a response. Please try again."
 
-
-        final_data={
-                "type":"complete",
-                "document_answer": document_answer,
-                "general_answer":general_answer,
-                "sources": sources
-            }
+        final_data = {
+            "type": "complete",
+            "document_answer": document_answer,
+            "general_answer": general_answer,
+            "sources": sources,
+        }
 
         yield f"data: {json.dumps(final_data)}\n\n"
 
     return Response(
-                generate(),
-                mimetype="text/event-stream",
-                headers = {
-                    "Cache-Control": "no-cache",
-                    "X-Accel-Buffering":"no",
-                    "Connection":"keep-alive"
-                },
-                
-                
-        )
+        generate(),
+        mimetype="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+            "Connection": "keep-alive"
+        },
+    )
 
 @app.route("/upload-progress")
 def get_upload_progress():
@@ -249,100 +422,106 @@ def get_upload_progress():
 @app.route("/upload", methods=["POST"])
 def upload():
     global faiss_index, chunks, upload_progress
-    file= request.files["file"]
-    if file.filename in uploaded_files:
-        return{
+    file = request.files.get("file")
+    if file is None or not file.filename:
+        return {"message": "No PDF file provided."}, 400
+
+    filename = os.path.basename(file.filename)
+    if filename in uploaded_files:
+        return {
             "message": "This file has already been uploaded",
-            "filename": file.filename
+            "filename": filename
         }, 409
-    file_path = "uploads/" + file.filename
+
+    os.makedirs("uploads", exist_ok=True)
+    file_path = os.path.join("uploads", filename)
     file.save(file_path)
 
-    upload_progress={
-         "percent":20,
-         "status":"Extracting PDF text..."
+    upload_progress = {
+        "percent": 20,
+        "status": "Extracting PDF text..."
     }
-    
+
     reader = PdfReader(file_path)
-   
 
-
-
-    new_chunks =[]
-    total_pages =len(reader.pages)
+    new_chunks = []
+    total_pages = len(reader.pages)
 
     chunk_size = 500
     overlap = 100
 
-    for page_number, page in enumerate(reader.pages,start=1):
-        upload_progress={
-            "percent": 20 + int((page_number/total_pages)*20),
-            "status": f"Extracting page {page_number}of {total_pages}..."
+    for page_number, page in enumerate(reader.pages, start=1):
+        upload_progress = {
+            "percent": 20 + int((page_number / max(total_pages, 1)) * 20),
+            "status": f"Extracting page {page_number} of {total_pages}..."
         }
-        page_text =page.extract_text() or ""
+        page_text = page.extract_text() or ""
 
-        position =0
-
+        position = 0
         while position < len(page_text):
-            chunk= page_text[position:position+chunk_size]
-            new_chunks.append({
-                "text": chunk,
-                "page": page_number,
-                "filename": file.filename
-            })
-            position+= chunk_size-overlap
+            chunk = page_text[position:position + chunk_size]
+            if chunk.strip():
+                new_chunks.append({
+                    "text": chunk,
+                    "page": page_number,
+                    "filename": filename
+                })
+            position += chunk_size - overlap
 
-    texts= [chunk["text"] for chunk in new_chunks]
+    if not new_chunks:
+        upload_progress = {"percent": 0, "status": "idle"}
+        return {
+            "message": "No readable text found in this PDF.",
+            "filename": filename
+        }, 400
 
+    texts = [chunk["text"] for chunk in new_chunks]
 
-    model= get_embedding_model()
-    all_vectors=[]
-    batch_size=32
-    total_batches=(len(texts)+batch_size-1)//batch_size
-    for i in range(0,len(texts),batch_size):
-        batch=texts[i:i+batch_size]
+    model = get_embedding_model()
+    all_vectors = []
+    batch_size = 32
+    total_batches = (len(texts) + batch_size - 1) // batch_size
+    for i in range(0, len(texts), batch_size):
+        batch = texts[i:i + batch_size]
 
-        batch_vectors=model.encode(
+        batch_vectors = model.encode(
             batch,
-            normalize_embeddings = True
+            normalize_embeddings=True
         )
 
         all_vectors.extend(batch_vectors)
-        completed_batches=(i//batch_size)+1
+        completed_batches = (i // batch_size) + 1
 
-        upload_progress={
-            "percent":40+int((completed_batches/total_batches)*50),
-            "status": f"Generating embeddings...{completed_batches}/{total_batches} batches"
+        upload_progress = {
+            "percent": 40 + int((completed_batches / total_batches) * 50),
+            "status": f"Generating embeddings... {completed_batches}/{total_batches} batches"
         }
-    vectors= np.asarray(all_vectors,dtype="float32")
 
+    vectors = np.asarray(all_vectors, dtype="float32")
     dimension = vectors.shape[1]
 
-    upload_progress={
-         "percent":90,
-         "status":"Updating FAISS index..."
+    upload_progress = {
+        "percent": 90,
+        "status": "Updating FAISS index..."
     }
 
     if faiss_index is None:
         faiss_index = faiss.IndexFlatIP(dimension)
 
     faiss_index.add(vectors)
-
     chunks.extend(new_chunks)
-    uploaded_files.add(file.filename)
+    uploaded_files.add(filename)
 
-    upload_progress={
-             "percent":100,
-             "status":"Upload complete!"
-        }
+    upload_progress = {
+        "percent": 100,
+        "status": "Upload complete!"
+    }
 
-    chunks.extend(new_chunks)
-    uploaded_files.add(file.filename)
-    return{
-        "filename": file.filename,
+    return {
+        "filename": filename,
         "chunks": len(chunks),
         "vectors": vectors.shape[0]
-        }
+    }
 
 @app.route("/")
 def home():

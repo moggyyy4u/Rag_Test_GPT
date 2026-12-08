@@ -1,3 +1,17 @@
+function createAnswerSection(title) {
+    const section = document.createElement("div");
+    section.className = "answer-section";
+
+    const heading = document.createElement("h3");
+    heading.textContent = title;
+
+    const paragraph = document.createElement("p");
+    paragraph.style.whiteSpace = "pre-wrap";
+
+    section.append(heading, paragraph);
+    return { section, paragraph };
+}
+
 async function sendMessage() {
     const input = document.getElementById("messageInput");
     const message = input.value.trim();
@@ -11,32 +25,51 @@ async function sendMessage() {
     const messageDiv = document.createElement("div");
     messageDiv.className = "chat-message";
 
-    messageDiv.innerHTML = `
-        <div class="user-question">
-            <p></p>
-        </div>
+    const userQuestion = document.createElement("div");
+    userQuestion.className = "user-question";
+    const userPara = document.createElement("p");
+    userPara.textContent = message;
+    userQuestion.appendChild(userPara);
 
-        <div class="answer-section">
-            <p id="streamedAnswer"></p>
-        </div>
-    `;
-   
-    messageDiv.querySelector(".user-question p").textContent = message;
+    const statusSection = document.createElement("div");
+    statusSection.className = "answer-section";
+    const statusPara = document.createElement("p");
+    statusPara.textContent = "Thinking...";
+    statusSection.appendChild(statusPara);
 
+    messageDiv.append(userQuestion, statusSection);
     chatHistory.appendChild(messageDiv);
 
-    const streamedAnswer = messageDiv.querySelector("#streamedAnswer");
+    let docUI = null;
+    let genUI = null;
+
+    function ensureDocSection() {
+        if (!docUI) {
+            docUI = createAnswerSection("From your uploaded notes");
+            if (genUI) {
+                messageDiv.insertBefore(docUI.section, genUI.section);
+            } else {
+                messageDiv.appendChild(docUI.section);
+            }
+        }
+        return docUI;
+    }
+
+    function ensureGenSection() {
+        if (!genUI) {
+            genUI = createAnswerSection("General knowledge");
+            messageDiv.appendChild(genUI.section);
+        }
+        return genUI;
+    }
 
     try {
-
         const response = await fetch("/chat", {
             method: "POST",
             headers: {
                 "Content-Type": "application/json"
             },
-            body: JSON.stringify({
-                message: message
-            })
+            body: JSON.stringify({ message })
         });
 
         if (!response.ok) {
@@ -47,79 +80,59 @@ async function sendMessage() {
         const decoder = new TextDecoder();
 
         let buffer = "";
-        let receivedText="";
         let finalData = null;
 
-        let currentSection=null;
-        let documentText="";
-        let generalText="";
-        let pendingText="";
-        let hasDocumentContext=false;
         while (true) {
-
             const { value, done } = await reader.read();
-
             if (done) break;
 
             buffer += decoder.decode(value, { stream: true });
-            
-
             const events = buffer.split("\n\n");
-
             buffer = events.pop();
 
             for (const event of events) {
-
                 if (!event.startsWith("data: ")) continue;
 
                 const data = JSON.parse(event.slice(6));
 
-                if(data.type==="start"){
-                    hasDocumentContext=data.has_document_context;
-                }
-
-                if (data.type === "token")    {
-                    streamedAnswer.textContent = "Generating answer...";
-                }
-                if (data.type === "complete") {
+                if (data.type === "token") {
+                    if (statusSection.parentNode) {
+                        statusSection.remove();
+                    }
+                    if (data.section === "document") {
+                        ensureDocSection().paragraph.textContent += data.content;
+                    } else {
+                        ensureGenSection().paragraph.textContent += data.content;
+                    }
+                } else if (data.type === "complete") {
                     finalData = data;
                 }
             }
         }
-        console.log("FULL MODEL RESPONSE:",receivedText);
-        
-        messageDiv.querySelector(".answer-section").remove();
+
+        if (statusSection.parentNode) {
+            statusSection.remove();
+        }
+
+        if (!finalData) {
+            throw new Error("Stream ended before completion event.");
+        }
 
         if (finalData.document_answer) {
-            const documentSection = document.createElement("div");
-            documentSection.className = "answer-section";
-
-            const heading = document.createElement("h3");
-            heading.textContent = "From your uploaded notes";
-
-            const paragraph = document.createElement("p");
-            paragraph.textContent = finalData.document_answer;
-
-            documentSection.append(heading, paragraph);
-            messageDiv.appendChild(documentSection);
+            ensureDocSection().paragraph.textContent = finalData.document_answer;
+        } else if (docUI) {
+            docUI.section.remove();
+            docUI = null;
         }
 
         if (finalData.general_answer) {
-            const generalSection = document.createElement("div");
-            generalSection.className = "answer-section";
-
-            const heading = document.createElement("h3");
-            heading.textContent = "General knowledge";
-
-            const paragraph = document.createElement("p");
-            paragraph.textContent = finalData.general_answer;
-
-            generalSection.append(heading, paragraph);
-            messageDiv.appendChild(generalSection);
+            ensureGenSection().paragraph.textContent = finalData.general_answer;
+        } else if (genUI) {
+            genUI.section.remove();
+            genUI = null;
         }
 
         if (finalData.sources && finalData.sources.length > 0) {
-
             const sourcesSection = document.createElement("div");
             sourcesSection.className = "sources-section";
 
@@ -130,41 +143,35 @@ async function sendMessage() {
 
             const sourceList = sourcesSection.querySelector(".source-list");
             const seenSources = new Set();
-
             let sourceNumber = 1;
 
             finalData.sources.forEach(source => {
-
                 const sourceKey = `${source.filename}-${source.page}`;
-
                 if (seenSources.has(sourceKey)) return;
 
                 seenSources.add(sourceKey);
 
                 const sourceCard = document.createElement("div");
                 sourceCard.className = "source-card";
-
                 sourceCard.textContent =
                     `${sourceNumber}. ${source.filename} — Page ${source.page}`;
 
                 sourceList.appendChild(sourceCard);
-
                 sourceNumber++;
             });
 
             messageDiv.appendChild(sourcesSection);
         }
-
-    }  catch (error) {
-
+    } catch (error) {
+        if (statusSection.parentNode) {
+            statusSection.remove();
+        }
         const errorDiv = document.createElement("div");
-
         errorDiv.className = "answer-section";
         errorDiv.textContent =
             "Something went wrong. Please check that Flask and Ollama are running.";
 
         messageDiv.appendChild(errorDiv);
-
         console.error(error);
     }
 }
