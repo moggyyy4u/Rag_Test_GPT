@@ -1,3 +1,6 @@
+let isSending = false;
+const conversationHistory = [];
+
 function createAnswerSection(title) {
     const section = document.createElement("div");
     section.className = "answer-section";
@@ -5,19 +8,146 @@ function createAnswerSection(title) {
     const heading = document.createElement("h3");
     heading.textContent = title;
 
-    const paragraph = document.createElement("p");
-    paragraph.style.whiteSpace = "pre-wrap";
+    const body = document.createElement("div");
+    body.className = "markdown-body";
 
-    section.append(heading, paragraph);
-    return { section, paragraph };
+    section.append(heading, body);
+    return { section, body };
+}
+
+function appendInlineMarkdown(parent, text) {
+    const tokenRegex = /(`[^`]+`|\*\*[^*]+\*\*|\*[^*\n]+\*)/g;
+    let lastIndex = 0;
+    let match;
+
+    while ((match = tokenRegex.exec(text)) !== null) {
+        if (match.index > lastIndex) {
+            parent.appendChild(document.createTextNode(text.slice(lastIndex, match.index)));
+        }
+
+        const token = match[0];
+        let el;
+        if (token.startsWith("`")) {
+            el = document.createElement("code");
+            el.textContent = token.slice(1, -1);
+        } else if (token.startsWith("**")) {
+            el = document.createElement("strong");
+            el.textContent = token.slice(2, -2);
+        } else {
+            el = document.createElement("em");
+            el.textContent = token.slice(1, -1);
+        }
+        parent.appendChild(el);
+        lastIndex = tokenRegex.lastIndex;
+    }
+
+    if (lastIndex < text.length) {
+        parent.appendChild(document.createTextNode(text.slice(lastIndex)));
+    }
+}
+
+function renderTextBlocks(container, text) {
+    const lines = text.split(/\r?\n/);
+    let listEl = null;
+    let listTag = null;
+
+    function closeList() {
+        if (listEl) {
+            container.appendChild(listEl);
+            listEl = null;
+            listTag = null;
+        }
+    }
+
+    for (const line of lines) {
+        const trimmed = line.trim();
+        if (!trimmed) {
+            closeList();
+            continue;
+        }
+
+        const ulMatch = trimmed.match(/^[-*]\s+(.*)$/);
+        const olMatch = trimmed.match(/^\d+\.\s+(.*)$/);
+        const headingMatch = trimmed.match(/^#{1,4}\s+(.*)$/);
+
+        if (ulMatch) {
+            if (listTag !== "ul") {
+                closeList();
+                listTag = "ul";
+                listEl = document.createElement("ul");
+            }
+            const li = document.createElement("li");
+            appendInlineMarkdown(li, ulMatch[1]);
+            listEl.appendChild(li);
+        } else if (olMatch) {
+            if (listTag !== "ol") {
+                closeList();
+                listTag = "ol";
+                listEl = document.createElement("ol");
+            }
+            const li = document.createElement("li");
+            appendInlineMarkdown(li, olMatch[1]);
+            listEl.appendChild(li);
+        } else if (headingMatch) {
+            closeList();
+            const h4 = document.createElement("h4");
+            appendInlineMarkdown(h4, headingMatch[1]);
+            container.appendChild(h4);
+        } else {
+            closeList();
+            const p = document.createElement("p");
+            appendInlineMarkdown(p, trimmed);
+            container.appendChild(p);
+        }
+    }
+
+    closeList();
+}
+
+function renderMarkdown(container, rawText) {
+    container.innerHTML = "";
+    if (!rawText) return;
+
+    const segments = rawText.split(/(```[\s\S]*?```)/g);
+    for (const segment of segments) {
+        if (!segment) continue;
+        if (segment.startsWith("```") && segment.endsWith("```") && segment.length >= 6) {
+            const inner = segment.slice(3, -3).replace(/^[a-zA-Z0-9_-]+\r?\n/, "");
+            const pre = document.createElement("pre");
+            const code = document.createElement("code");
+            code.textContent = inner.trim();
+            pre.appendChild(code);
+            container.appendChild(pre);
+        } else {
+            renderTextBlocks(container, segment);
+        }
+    }
+}
+
+function scrollToLatest(element) {
+    if (element && typeof element.scrollIntoView === "function") {
+        element.scrollIntoView({ behavior: "auto", block: "end" });
+    }
 }
 
 async function sendMessage() {
+    if (isSending) return;
+
     const input = document.getElementById("messageInput");
+    const sendBtn = document.getElementById("sendBtn");
+    const filterSelect = document.getElementById("documentFilter");
     const message = input.value.trim();
 
     if (!message) return;
 
+    const selectedFilename = filterSelect ? filterSelect.value : "";
+    const historySnapshot = conversationHistory.slice(-6);
+
+    isSending = true;
+    if (sendBtn) {
+        sendBtn.disabled = true;
+        sendBtn.textContent = "Sending...";
+    }
     input.value = "";
 
     const chatHistory = document.getElementById("chatHistory");
@@ -28,7 +158,9 @@ async function sendMessage() {
     const userQuestion = document.createElement("div");
     userQuestion.className = "user-question";
     const userPara = document.createElement("p");
-    userPara.textContent = message;
+    userPara.textContent = selectedFilename
+        ? `[${selectedFilename}] ${message}`
+        : message;
     userQuestion.appendChild(userPara);
 
     const statusSection = document.createElement("div");
@@ -39,9 +171,12 @@ async function sendMessage() {
 
     messageDiv.append(userQuestion, statusSection);
     chatHistory.appendChild(messageDiv);
+    scrollToLatest(messageDiv);
 
     let docUI = null;
     let genUI = null;
+    let docRaw = "";
+    let genRaw = "";
 
     function ensureDocSection() {
         if (!docUI) {
@@ -69,7 +204,11 @@ async function sendMessage() {
             headers: {
                 "Content-Type": "application/json"
             },
-            body: JSON.stringify({ message })
+            body: JSON.stringify({
+                message,
+                filename: selectedFilename || null,
+                history: historySnapshot
+            })
         });
 
         if (!response.ok) {
@@ -100,10 +239,13 @@ async function sendMessage() {
                         statusSection.remove();
                     }
                     if (data.section === "document") {
-                        ensureDocSection().paragraph.textContent += data.content;
+                        docRaw += data.content;
+                        renderMarkdown(ensureDocSection().body, docRaw);
                     } else {
-                        ensureGenSection().paragraph.textContent += data.content;
+                        genRaw += data.content;
+                        renderMarkdown(ensureGenSection().body, genRaw);
                     }
+                    scrollToLatest(messageDiv);
                 } else if (data.type === "complete") {
                     finalData = data;
                 }
@@ -119,29 +261,41 @@ async function sendMessage() {
         }
 
         if (finalData.document_answer) {
-            ensureDocSection().paragraph.textContent = finalData.document_answer;
+            renderMarkdown(ensureDocSection().body, finalData.document_answer);
         } else if (docUI) {
             docUI.section.remove();
             docUI = null;
         }
 
         if (finalData.general_answer) {
-            ensureGenSection().paragraph.textContent = finalData.general_answer;
+            renderMarkdown(ensureGenSection().body, finalData.general_answer);
         } else if (genUI) {
             genUI.section.remove();
             genUI = null;
+        }
+
+        const assistantSummary = [
+            finalData.document_answer ? `Notes: ${finalData.document_answer}` : "",
+            finalData.general_answer ? `General: ${finalData.general_answer}` : ""
+        ].filter(Boolean).join("\n\n");
+
+        if (assistantSummary) {
+            conversationHistory.push({ role: "user", content: message });
+            conversationHistory.push({ role: "assistant", content: assistantSummary });
         }
 
         if (finalData.sources && finalData.sources.length > 0) {
             const sourcesSection = document.createElement("div");
             sourcesSection.className = "sources-section";
 
-            sourcesSection.innerHTML = `
-                <h3>Sources</h3>
-                <div class="source-list"></div>
-            `;
+            const sourcesHeading = document.createElement("h3");
+            sourcesHeading.textContent = "Sources";
 
-            const sourceList = sourcesSection.querySelector(".source-list");
+            const sourceList = document.createElement("div");
+            sourceList.className = "source-list";
+
+            sourcesSection.append(sourcesHeading, sourceList);
+
             const seenSources = new Set();
             let sourceNumber = 1;
 
@@ -153,8 +307,43 @@ async function sendMessage() {
 
                 const sourceCard = document.createElement("div");
                 sourceCard.className = "source-card";
-                sourceCard.textContent =
-                    `${sourceNumber}. ${source.filename} — Page ${source.page}`;
+
+                const header = document.createElement("div");
+                header.className = "source-card-header";
+
+                const label = document.createElement("strong");
+                label.textContent = `${sourceNumber}. ${source.filename}`;
+
+                const pageBadge = document.createElement("span");
+                pageBadge.textContent = `Page ${source.page}`;
+
+                const metaRight = document.createElement("div");
+                metaRight.className = "source-card-actions";
+                metaRight.append(pageBadge);
+
+                header.append(label, metaRight);
+                sourceCard.appendChild(header);
+
+                if (source.text) {
+                    const toggleBtn = document.createElement("button");
+                    toggleBtn.type = "button";
+                    toggleBtn.className = "excerpt-toggle-btn";
+                    toggleBtn.textContent = "Show excerpt";
+
+                    const excerptPre = document.createElement("pre");
+                    excerptPre.className = "source-excerpt";
+                    excerptPre.textContent = source.text;
+                    excerptPre.style.display = "none";
+
+                    toggleBtn.addEventListener("click", () => {
+                        const isHidden = excerptPre.style.display === "none";
+                        excerptPre.style.display = isHidden ? "block" : "none";
+                        toggleBtn.textContent = isHidden ? "Hide excerpt" : "Show excerpt";
+                    });
+
+                    metaRight.appendChild(toggleBtn);
+                    sourceCard.appendChild(excerptPre);
+                }
 
                 sourceList.appendChild(sourceCard);
                 sourceNumber++;
@@ -162,6 +351,8 @@ async function sendMessage() {
 
             messageDiv.appendChild(sourcesSection);
         }
+
+        scrollToLatest(messageDiv);
     } catch (error) {
         if (statusSection.parentNode) {
             statusSection.remove();
@@ -173,6 +364,12 @@ async function sendMessage() {
 
         messageDiv.appendChild(errorDiv);
         console.error(error);
+    } finally {
+        isSending = false;
+        if (sendBtn) {
+            sendBtn.disabled = false;
+            sendBtn.textContent = "Send";
+        }
     }
 }
 
@@ -273,6 +470,7 @@ async function uploadFile() {
 
 async function loadDocuments() {
     const listEl = document.getElementById("documentList");
+    const filterSelect = document.getElementById("documentFilter");
     if (!listEl) return;
 
     try {
@@ -282,6 +480,26 @@ async function loadDocuments() {
         }
         const data = await response.json();
         const docs = data.documents || [];
+
+        if (filterSelect) {
+            const previousValue = filterSelect.value;
+            filterSelect.innerHTML = "";
+            const allOption = document.createElement("option");
+            allOption.value = "";
+            allOption.textContent = "All uploaded documents";
+            filterSelect.appendChild(allOption);
+
+            docs.forEach(doc => {
+                const opt = document.createElement("option");
+                opt.value = doc.filename;
+                opt.textContent = doc.filename;
+                filterSelect.appendChild(opt);
+            });
+
+            if (docs.some(d => d.filename === previousValue)) {
+                filterSelect.value = previousValue;
+            }
+        }
 
         listEl.innerHTML = "";
         if (docs.length === 0) {
@@ -322,6 +540,10 @@ async function loadDocuments() {
 }
 
 async function deleteDocument(filename, button) {
+    if (!window.confirm(`Delete "${filename}" and remove it from the search index?`)) {
+        return;
+    }
+
     const uploadResponse = document.getElementById("uploadResponse");
     if (button) {
         button.disabled = true;
@@ -348,8 +570,8 @@ async function deleteDocument(filename, button) {
     }
 }
 
-document.getElementById("messageInput").addEventListener("keydown",function(event){
-    if (event.key === "Enter"){
+document.getElementById("messageInput").addEventListener("keydown", function(event) {
+    if (event.key === "Enter" && !isSending) {
         sendMessage();
     }
 });

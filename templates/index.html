@@ -9,9 +9,13 @@
 
     <h1>Moggyyy AI Chatbot</h1>
 
-    <input id="messageInput" type="text" placeholder="Ask a question...">
-
-    <button onclick="sendMessage()">Send</button>
+    <div class="chat-controls">
+        <input id="messageInput" type="text" placeholder="Ask a question...">
+        <select id="documentFilter" aria-label="Filter by uploaded document">
+            <option value="">All uploaded documents</option>
+        </select>
+        <button id="sendBtn" onclick="sendMessage()">Send</button>
+    </div>
 
     <div id="chatHistory"></div>
 

@@ -30,14 +30,24 @@ body {
 }
 
 .source-card {
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    gap: 12px;
     padding: 12px;
     margin-top: 10px;
     background-color: #f4f6f8;
     border-radius: 8px;
+}
+
+.source-card-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 12px;
+}
+
+.source-card-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-shrink: 0;
 }
 
 .source-card strong {
@@ -51,6 +61,71 @@ body {
     background-color: #e2e8f0;
     padding: 5px 8px;
     border-radius: 6px;
+}
+
+.excerpt-toggle-btn {
+    padding: 5px 10px;
+    font-size: 12px;
+    background-color: #475569;
+}
+
+.excerpt-toggle-btn:hover {
+    background-color: #334155;
+}
+
+.source-excerpt {
+    margin: 10px 0 0 0;
+    padding: 10px;
+    background-color: white;
+    border: 1px solid #cbd5e1;
+    border-radius: 6px;
+    font-family: inherit;
+    font-size: 13px;
+    line-height: 1.5;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+}
+
+.markdown-body p {
+    margin: 0 0 10px 0;
+    line-height: 1.6;
+}
+
+.markdown-body p:last-child {
+    margin-bottom: 0;
+}
+
+.markdown-body ul,
+.markdown-body ol {
+    margin: 0 0 10px 20px;
+    padding: 0;
+    line-height: 1.6;
+}
+
+.markdown-body h4 {
+    margin: 10px 0 6px 0;
+}
+
+.markdown-body code {
+    background-color: #f1f5f9;
+    padding: 2px 5px;
+    border-radius: 4px;
+    font-size: 13px;
+}
+
+.markdown-body pre {
+    background-color: #0f172a;
+    color: #f8fafc;
+    padding: 12px;
+    border-radius: 8px;
+    overflow-x: auto;
+    margin: 8px 0;
+}
+
+.markdown-body pre code {
+    background: none;
+    padding: 0;
+    color: inherit;
 }
 
 .chat-message {
@@ -80,8 +155,17 @@ body {
     max-width: 90%;
     margin-right: auto;
 }
+.chat-controls {
+    display: flex;
+    gap: 10px;
+    align-items: center;
+    flex-wrap: wrap;
+    margin-bottom: 20px;
+}
+
 #messageInput {
-    width: 70%;
+    flex: 1;
+    min-width: 240px;
     padding: 12px;
     border: 1px solid #cbd5e1;
     border-radius: 8px;
@@ -89,7 +173,17 @@ body {
     outline: none;
 }
 
-#messageInput:focus {
+#documentFilter {
+    padding: 12px;
+    border: 1px solid #cbd5e1;
+    border-radius: 8px;
+    font-size: 14px;
+    background-color: white;
+    max-width: 240px;
+}
+
+#messageInput:focus,
+#documentFilter:focus {
     border-color: #2563eb;
 }
 
@@ -105,6 +199,11 @@ button {
 
 button:hover {
     background-color: #1d4ed8;
+}
+
+button:disabled {
+    opacity: 0.6;
+    cursor: not-allowed;
 }
 #fileInput {
     margin: 12px 0;

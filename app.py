@@ -102,6 +102,109 @@ def list_indexed_documents():
     ]
 
 
+def index_pdf_file(file_path, filename, track_progress=False):
+    """Extract, chunk, embed, and persist a PDF file into the FAISS store."""
+    global faiss_index, chunks, upload_progress
+
+    if track_progress:
+        upload_progress = {"percent": 20, "status": "Extracting PDF text..."}
+
+    reader = PdfReader(file_path)
+    new_chunks = []
+    total_pages = len(reader.pages)
+    chunk_size = 500
+    overlap = 100
+
+    for page_number, page in enumerate(reader.pages, start=1):
+        if track_progress:
+            upload_progress = {
+                "percent": 20 + int((page_number / max(total_pages, 1)) * 20),
+                "status": f"Extracting page {page_number} of {total_pages}..."
+            }
+        page_text = page.extract_text() or ""
+
+        position = 0
+        while position < len(page_text):
+            chunk = page_text[position:position + chunk_size]
+            if chunk.strip():
+                new_chunks.append({
+                    "text": chunk,
+                    "page": page_number,
+                    "filename": filename
+                })
+            position += chunk_size - overlap
+
+    if not new_chunks:
+        return None
+
+    texts = [chunk["text"] for chunk in new_chunks]
+    model = get_embedding_model()
+    all_vectors = []
+    batch_size = 32
+    total_batches = (len(texts) + batch_size - 1) // batch_size
+
+    for i in range(0, len(texts), batch_size):
+        batch = texts[i:i + batch_size]
+        batch_vectors = model.encode(batch, normalize_embeddings=True)
+        all_vectors.extend(batch_vectors)
+
+        if track_progress:
+            completed_batches = (i // batch_size) + 1
+            upload_progress = {
+                "percent": 40 + int((completed_batches / total_batches) * 50),
+                "status": f"Generating embeddings... {completed_batches}/{total_batches} batches"
+            }
+
+    vectors = np.asarray(all_vectors, dtype="float32")
+    dimension = vectors.shape[1]
+
+    if track_progress:
+        upload_progress = {"percent": 90, "status": "Updating FAISS index..."}
+
+    with store_lock:
+        if filename in uploaded_files:
+            raise ValueError("Duplicate filename")
+
+        if faiss_index is None:
+            faiss_index = faiss.IndexFlatIP(dimension)
+
+        faiss_index.add(vectors)
+        chunks.extend(new_chunks)
+        uploaded_files.add(filename)
+        save_vector_store()
+        total_chunks = len(chunks)
+
+    if track_progress:
+        upload_progress = {"percent": 100, "status": "Upload complete!"}
+
+    return total_chunks, vectors.shape[0]
+
+
+def sync_uploads_directory(uploads_dir="uploads"):
+    """Index any PDF files already present in uploads_dir that are not yet stored."""
+    if not os.path.isdir(uploads_dir):
+        return 0
+
+    indexed_count = 0
+    for name in sorted(os.listdir(uploads_dir)):
+        if not name.lower().endswith(".pdf"):
+            continue
+        with store_lock:
+            if name in uploaded_files:
+                continue
+        file_path = os.path.join(uploads_dir, name)
+        if not os.path.isfile(file_path):
+            continue
+        try:
+            result = index_pdf_file(file_path, name, track_progress=False)
+            if result is not None:
+                indexed_count += 1
+                print(f"Synced existing PDF: {name} ({result[1]} vectors)")
+        except Exception as exc:
+            print(f"Skipping existing PDF {name}: {exc}")
+    return indexed_count
+
+
 load_vector_store()
 
 
@@ -122,7 +225,7 @@ MARKER_PREFIXES = tuple(
 )
 
 
-def retrieve_chunks(message, top_k=3, threshold=0.40):
+def retrieve_chunks(message, top_k=3, threshold=0.40, filename_filter=None):
     """Retrieve top-k normalized PDF chunks meeting the similarity threshold."""
     with store_lock:
         if faiss_index is None or not chunks:
@@ -136,7 +239,8 @@ def retrieve_chunks(message, top_k=3, threshold=0.40):
     with store_lock:
         if faiss_index is None or not chunks:
             return []
-        similarities, indices = faiss_index.search(question_vector, top_k)
+        search_k = len(chunks) if filename_filter else min(top_k, len(chunks))
+        similarities, indices = faiss_index.search(question_vector, search_k)
 
         print("Similarities scores: ", similarities[0])
         print(f"Retrieved indices: {indices[0]}")
@@ -147,6 +251,9 @@ def retrieve_chunks(message, top_k=3, threshold=0.40):
                 continue
 
             chunk = chunks[idx]
+            if filename_filter and chunk["filename"] != filename_filter:
+                continue
+
             print(f"Score: {score}")
             print(f"Page: {chunk['page']}")
             print(f"Chunk text: {chunk['text']}")
@@ -159,6 +266,8 @@ def retrieve_chunks(message, top_k=3, threshold=0.40):
                 "score": float(score),
                 "vector": faiss_index.reconstruct(int(idx)),
             })
+            if len(retrieved) >= top_k:
+                break
 
     return retrieved
 
@@ -297,15 +406,29 @@ def _split_units(text):
                 units[-1] = (units[-1][0], units[-1][1] + line)
             continue
 
-        parts = re.split(r"(?<=[.!?])\s+(?=[A-Z0-9`*\"'(])", stripped)
+        list_match = re.match(r"^(\s*(?:\d+\.|[-*])\s+)(.*)$", stripped)
+        prefix = list_match.group(1) if list_match else ""
+        body = list_match.group(2) if list_match else stripped
+
+        parts = re.split(r"(?<=[.!?])\s+(?=[A-Z0-9`*\"'(])", body)
+        if prefix and parts:
+            parts[0] = prefix + parts[0]
+
         for idx, part in enumerate(parts):
+            cleaned = part.strip()
+            if not cleaned:
+                continue
             sep = " " if idx < len(parts) - 1 else newline
-            units.append((part.strip(), sep))
+            units.append((cleaned, sep))
     return units
 
 
 def _join_units(units):
-    return "".join(f"{text}{sep}" for text, sep in units).strip()
+    parts = []
+    for idx, (text, sep) in enumerate(units):
+        effective_sep = sep if sep or idx == len(units) - 1 else "\n"
+        parts.append(f"{text}{effective_sep}")
+    return "".join(parts).strip()
 
 
 DISCLAIMER_PATTERNS = (
@@ -324,6 +447,13 @@ DISCLAIMER_PATTERNS = (
 )
 
 
+EMPTY_PLACEHOLDERS = {"none", "none.", "n/a", "n/a."}
+
+
+def _is_empty_placeholder(text):
+    return text.strip().lower() in EMPTY_PLACEHOLDERS
+
+
 def _is_meta_disclaimer(text):
     lower = text.lower()
     return any(pattern in lower for pattern in DISCLAIMER_PATTERNS)
@@ -332,13 +462,17 @@ def _is_meta_disclaimer(text):
 def reconcile_sections(raw_doc, raw_gen, retrieved_chunks):
     """Verify note grounding, strip meta-disclaimers, deduplicate general text, and filter sources."""
     if not retrieved_chunks:
-        return "", raw_gen.strip(), []
+        cleaned_gen = "" if _is_empty_placeholder(raw_gen) else raw_gen.strip()
+        return "", cleaned_gen, []
 
     doc_units = [
         (text, sep) for text, sep in _split_units(raw_doc)
-        if not _is_meta_disclaimer(text)
+        if not _is_meta_disclaimer(text) and not _is_empty_placeholder(text)
     ]
-    gen_units = _split_units(raw_gen)
+    gen_units = [
+        (text, sep) for text, sep in _split_units(raw_gen)
+        if not _is_empty_placeholder(text)
+    ]
 
     if not doc_units and not gen_units:
         return "", "", []
@@ -404,25 +538,47 @@ def reconcile_sections(raw_doc, raw_gen, retrieved_chunks):
     return document_answer, general_answer, sources
 
 
+def _sanitize_history(raw_history, max_messages=6):
+    """Keep up to max_messages valid user/assistant turns from chat history."""
+    if not isinstance(raw_history, list):
+        return []
+    cleaned = []
+    for item in raw_history:
+        if not isinstance(item, dict):
+            continue
+        role = item.get("role")
+        content = item.get("content")
+        if role in ("user", "assistant") and isinstance(content, str) and content.strip():
+            cleaned.append({"role": role, "content": content.strip()})
+    return cleaned[-max_messages:]
+
+
 @app.route("/chat", methods=["POST"])
 def chat():
-    global faiss_index, chunks
-    data = request.get_json()
-    message = data["message"]
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return {"message": "Invalid JSON payload."}, 400
+
+    raw_message = data.get("message")
+    message = raw_message.strip() if isinstance(raw_message, str) else ""
+    if not message:
+        return {"message": "Message is required."}, 400
+
+    raw_filename = data.get("filename")
+    filename_filter = os.path.basename(raw_filename.strip()) if isinstance(raw_filename, str) and raw_filename.strip() else None
+    history = _sanitize_history(data.get("history"))
 
     print("FAISS index:", faiss_index)
     print("Number of chunks:", len(chunks))
-    retrieved_chunks = retrieve_chunks(message, top_k=3, threshold=0.40)
+    retrieved_chunks = retrieve_chunks(
+        message, top_k=3, threshold=0.40, filename_filter=filename_filter
+    )
     prompt = build_chat_prompt(message, retrieved_chunks)
+    ollama_messages = history + [{"role": "user", "content": prompt}]
 
     response = ollama.chat(
         model="qwen2.5:3b",
-        messages=[
-            {
-                "role": "user",
-                "content": prompt
-            }
-        ],
+        messages=ollama_messages,
         stream=True
     )
 
@@ -485,54 +641,32 @@ def get_upload_progress():
 
 @app.route("/upload", methods=["POST"])
 def upload():
-    global faiss_index, chunks, upload_progress
+    global upload_progress
     file = request.files.get("file")
     if file is None or not file.filename:
         return {"message": "No PDF file provided."}, 400
 
     filename = os.path.basename(file.filename)
-    if filename in uploaded_files:
-        return {
-            "message": "This file has already been uploaded",
-            "filename": filename
-        }, 409
+    with store_lock:
+        if filename in uploaded_files:
+            return {
+                "message": "This file has already been uploaded",
+                "filename": filename
+            }, 409
 
     os.makedirs("uploads", exist_ok=True)
     file_path = os.path.join("uploads", filename)
     file.save(file_path)
 
-    upload_progress = {
-        "percent": 20,
-        "status": "Extracting PDF text..."
-    }
+    try:
+        result = index_pdf_file(file_path, filename, track_progress=True)
+    except ValueError:
+        return {
+            "message": "This file has already been uploaded",
+            "filename": filename
+        }, 409
 
-    reader = PdfReader(file_path)
-
-    new_chunks = []
-    total_pages = len(reader.pages)
-
-    chunk_size = 500
-    overlap = 100
-
-    for page_number, page in enumerate(reader.pages, start=1):
-        upload_progress = {
-            "percent": 20 + int((page_number / max(total_pages, 1)) * 20),
-            "status": f"Extracting page {page_number} of {total_pages}..."
-        }
-        page_text = page.extract_text() or ""
-
-        position = 0
-        while position < len(page_text):
-            chunk = page_text[position:position + chunk_size]
-            if chunk.strip():
-                new_chunks.append({
-                    "text": chunk,
-                    "page": page_number,
-                    "filename": filename
-                })
-            position += chunk_size - overlap
-
-    if not new_chunks:
+    if result is None:
         if os.path.exists(file_path):
             os.remove(file_path)
         upload_progress = {"percent": 0, "status": "idle"}
@@ -541,60 +675,11 @@ def upload():
             "filename": filename
         }, 400
 
-    texts = [chunk["text"] for chunk in new_chunks]
-
-    model = get_embedding_model()
-    all_vectors = []
-    batch_size = 32
-    total_batches = (len(texts) + batch_size - 1) // batch_size
-    for i in range(0, len(texts), batch_size):
-        batch = texts[i:i + batch_size]
-
-        batch_vectors = model.encode(
-            batch,
-            normalize_embeddings=True
-        )
-
-        all_vectors.extend(batch_vectors)
-        completed_batches = (i // batch_size) + 1
-
-        upload_progress = {
-            "percent": 40 + int((completed_batches / total_batches) * 50),
-            "status": f"Generating embeddings... {completed_batches}/{total_batches} batches"
-        }
-
-    vectors = np.asarray(all_vectors, dtype="float32")
-    dimension = vectors.shape[1]
-
-    upload_progress = {
-        "percent": 90,
-        "status": "Updating FAISS index..."
-    }
-
-    with store_lock:
-        if filename in uploaded_files:
-            return {
-                "message": "This file has already been uploaded",
-                "filename": filename
-            }, 409
-
-        if faiss_index is None:
-            faiss_index = faiss.IndexFlatIP(dimension)
-
-        faiss_index.add(vectors)
-        chunks.extend(new_chunks)
-        uploaded_files.add(filename)
-        save_vector_store()
-
-    upload_progress = {
-        "percent": 100,
-        "status": "Upload complete!"
-    }
-
+    total_chunks, added_vectors = result
     return {
         "filename": filename,
-        "chunks": len(chunks),
-        "vectors": vectors.shape[0]
+        "chunks": total_chunks,
+        "vectors": added_vectors
     }
 
 
@@ -657,4 +742,5 @@ def home():
 
 
 if __name__ == "__main__":
+    sync_uploads_directory()
     app.run(debug=True,use_reloader= False)
